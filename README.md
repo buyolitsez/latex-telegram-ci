@@ -1,8 +1,19 @@
 # latex-telegram-ci
 
-Reusable GitHub Actions workflow: builds `main.tex` (and a latexdiff PDF against the last sent version) and sends both PDFs to Telegram.
+A reusable GitHub Actions workflow for LaTeX papers. On every push that changes the manuscript it
 
-Usage in a paper repository, `.github/workflows/compile-and-send.yml`:
+- builds `main.tex`;
+- builds a [latexdiff](https://github.com/ftilmann/latexdiff) PDF against the last version that was sent, with a list of changed sections on its first page;
+- sends both PDFs to a Telegram chat, with the commits since the last sent version in the caption;
+- sends an error message instead if the PDF fails to build.
+
+The last sent commit is remembered by the `telegram-sent` tag in the paper repository.
+
+## Setup
+
+1. Create a Telegram bot with [@BotFather](https://t.me/BotFather) and add it to the chat that should receive the PDFs.
+2. In the paper repository, add the secrets `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`, either as repository secrets or in an environment named `TELEGRAM_BOT_TOKEN`.
+3. Add `.github/workflows/compile-and-send.yml` to the paper repository:
 
 ```yaml
 name: Build LaTeX and send PDF
@@ -27,11 +38,28 @@ jobs:
     with:
       title: "Paper title"
       baseline_commit: ${{ inputs.baseline_commit }}
-      # watched_paths: "main.tex defs.sty refs.bib sections/"   # default
-      # xelatex: false                                          # default: true
     secrets:
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
 ```
 
-`TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` are read from the environment `TELEGRAM_BOT_TOKEN` of the paper repository, or from its repository secrets passed as above.
+`contents: write` is needed to move the `telegram-sent` tag.
+
+## Inputs
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `title` | required | Paper title shown in the Telegram caption |
+| `watched_paths` | `main.tex defs.sty refs.bib sections/` | Space-separated paths; a push that changes none of them is skipped |
+| `xelatex` | `true` | Build with XeLaTeX; set to `false` for pdfLaTeX |
+| `baseline_commit` | empty | For manual runs: the commit to diff against (by default, the previous commit that changed the manuscript) |
+
+## Finding the chat id
+
+Send a message to the chat with the bot in it (in groups, `/start@your_bot` works even with privacy mode on), then open
+
+```
+https://api.telegram.org/bot<TOKEN>/getUpdates
+```
+
+and take `message.chat.id`. Group ids are negative; supergroup and channel ids start with `-100`.

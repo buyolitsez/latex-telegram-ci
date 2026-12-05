@@ -326,6 +326,7 @@ jobs:
           DIFF_PDF_BUILD_OUTCOME: ${{ steps.diff_pdf_build.outcome }}
           TITLE: ${{ inputs.title }}
           STEM: ${{ steps.main_diff.outputs.stem }}
+          BASE_REF: ${{ steps.main_diff.outputs.base_ref }}
         run: |
           set -euo pipefail
 
@@ -347,49 +348,73 @@ jobs:
             diff_ready="true"
           fi
 
-          {
-            if [ "$main_ready" = "true" ]; then
-              printf '%s PDF from commit %s\n' "$TITLE" "$commit_sha"
-              if [ -n "$page_count" ]; then
-                printf 'Pages in %s.pdf: %s\n' "$STEM" "$page_count"
-              fi
-              if [ "$diff_ready" != "true" ]; then
-                printf 'Diff PDF was not built; sending %s.pdf only.\n' "$STEM"
-              fi
-              printf '\n'
-            else
-              printf 'PDF failed to build for commit %s.\n\n' "$commit_sha"
-              printf '%s\n\n' "$TITLE"
-            fi
-            printf 'New commits:\n'
-            if [ "${GITHUB_EVENT_NAME:-}" = "push" ]; then
-              printf 'Compared against last successfully sent PDF commit: %s\n' '${{ steps.main_diff.outputs.base_ref }}'
-              if ! git log --pretty=format:'- %an: %s' "${{ steps.main_diff.outputs.base_ref }}..${GITHUB_SHA}" > /tmp/new_commits.txt; then
-                printf '%s\n' '- No commits found in diff range.'
-              else
-                if [ ! -s /tmp/new_commits.txt ]; then
-                  printf '%s\n' '- No new commits found.'
-                else
-                  cat /tmp/new_commits.txt
-                fi
-              fi
-            else
-              printf 'Compared against baseline commit: %s\n' '${{ steps.main_diff.outputs.base_ref }}'
-              if ! git log --pretty=format:'- %an: %s' '${{ steps.main_diff.outputs.base_ref }}..HEAD' > /tmp/new_commits.txt; then
-                printf '%s\n' '- No commits found in diff range.'
-              else
-                if [ ! -s /tmp/new_commits.txt ]; then
-                  printf '%s\n' '- No new commits found.'
-                else
-                  cat /tmp/new_commits.txt
-                fi
-              fi
-            fi
-          } > telegram-caption.txt
+          MAIN_READY="$main_ready" DIFF_READY="$diff_ready" PAGE_COUNT="$page_count" python3 <<'PY'
+          import html
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          def esc(text):
+              return html.escape(text, quote=False)
+
+          def visible_length(text):
+              return len(html.unescape(re.sub(r"<[^>]+>", "", text)))
+
+          env = os.environ
+          repo_url = f"{env['GITHUB_SERVER_URL']}/{env['GITHUB_REPOSITORY']}"
+          sha = env["GITHUB_SHA"]
+          main_ready = env["MAIN_READY"] == "true"
+          commit_link = f'<a href="{repo_url}/commit/{sha}">{sha[:7]}</a>'
+
+          lines = []
+          if main_ready:
+              lines.append(f"<b>{esc(env['TITLE'])}</b>")
+              pages = env["PAGE_COUNT"]
+              lines.append(f"{pages} pages · {commit_link}" if pages else commit_link)
+              if env["DIFF_READY"] != "true":
+                  lines.append("⚠️ Diff PDF was not built")
+          else:
+              lines.append(f"❌ <b>PDF failed to build</b> · {commit_link}")
+              lines.append(f"<b>{esc(env['TITLE'])}</b>")
+              lines.append(f'<a href="{repo_url}/actions/runs/{env["GITHUB_RUN_ID"]}">Build log</a>')
+
+          base = subprocess.run(
+              ["git", "rev-parse", "--verify", "--quiet", env["BASE_REF"] + "^{commit}"],
+              text=True,
+              stdout=subprocess.PIPE,
+          ).stdout.strip()
+          if base:
+              log = subprocess.run(
+                  ["git", "log", "--reverse", "--no-merges", "--format=%an%x1f%s", f"{base}..{sha}"],
+                  check=True,
+                  text=True,
+                  stdout=subprocess.PIPE,
+              ).stdout
+              commits = [line.split("\x1f", 1) for line in log.splitlines() if "\x1f" in line]
+              lines.append("")
+              lines.append(f'Changes since <a href="{repo_url}/compare/{base}...{sha}">{base[:7]}</a>:')
+              if not commits:
+                  lines.append("• no new commits")
+              # Telegram limits: 1024 characters for a caption, 4096 for a message.
+              limit = (1024 if main_ready else 4096) - 40
+              # Keep the newest commits that fit; mention how many earlier ones were left out.
+              items = []
+              for author, subject in reversed(commits):
+                  item = f"• <b>{esc(author)}</b>: {esc(subject)}"
+                  if visible_length("\n".join(lines + ["… and 999 earlier commits", item] + items)) > limit:
+                      break
+                  items.insert(0, item)
+              if len(items) < len(commits):
+                  lines.append(f"… and {len(commits) - len(items)} earlier commits")
+              lines.extend(items)
+
+          Path("telegram-caption.txt").write_text("\n".join(lines) + "\n")
+          PY
 
           if [ "$main_ready" = "true" ]; then
             if [ "$diff_ready" = "true" ]; then
-              media="$(jq -nc --rawfile caption telegram-caption.txt '[{"type":"document","media":"attach://main_pdf","caption":$caption,"disable_content_type_detection":true},{"type":"document","media":"attach://diff_pdf","disable_content_type_detection":true}]')"
+              media="$(jq -nc --rawfile caption telegram-caption.txt '[{"type":"document","media":"attach://main_pdf","caption":$caption,"parse_mode":"HTML","disable_content_type_detection":true},{"type":"document","media":"attach://diff_pdf","disable_content_type_detection":true}]')"
               curl -sSfL -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMediaGroup" \
                 -F "chat_id=${TELEGRAM_CHAT_ID}" \
                 -F "media=${media}" \
@@ -399,7 +424,8 @@ jobs:
               curl -sSfL -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendDocument" \
                 -F "chat_id=${TELEGRAM_CHAT_ID}" \
                 -F "document=@${STEM}.pdf" \
-                -F "caption=<telegram-caption.txt"
+                -F "caption=<telegram-caption.txt" \
+                -F "parse_mode=HTML"
             fi
 
             git config user.name "github-actions[bot]"
@@ -409,5 +435,7 @@ jobs:
           else
             curl -sSfL -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
               --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
-              --data-urlencode "text@telegram-caption.txt"
+              --data-urlencode "text@telegram-caption.txt" \
+              --data-urlencode "parse_mode=HTML" \
+              --data-urlencode 'link_preview_options={"is_disabled":true}'
           fi

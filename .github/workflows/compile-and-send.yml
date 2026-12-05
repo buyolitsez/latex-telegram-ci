@@ -88,6 +88,16 @@ jobs:
             fi
           fi
 
+          # A push that does not touch the manuscript itself (for example, a workflow change) sends nothing,
+          # even if earlier changes were never sent because their build failed.
+          if [ "${GITHUB_EVENT_NAME:-}" = "push" ]; then
+            push_before="$(jq -r '.before // empty' "$GITHUB_EVENT_PATH")"
+            if git cat-file -e "${push_before}^{commit}" 2>/dev/null &&
+               git diff --quiet "$push_before" HEAD -- "${watched_paths[@]}"; then
+              changed="false"
+            fi
+          fi
+
           echo "base_ref=$base_ref" >> "$GITHUB_OUTPUT"
           echo "changed=$changed" >> "$GITHUB_OUTPUT"
           if [ "$changed" = "false" ]; then

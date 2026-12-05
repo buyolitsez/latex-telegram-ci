@@ -2,7 +2,7 @@
 
 A reusable GitHub Actions workflow for LaTeX papers. On every push that changes the manuscript it
 
-- builds `main.tex`;
+- builds the main LaTeX file (`main.tex` by default);
 - builds a [latexdiff](https://github.com/ftilmann/latexdiff) PDF against the last version that was sent, with a list of changed sections on its first page;
 - sends both PDFs to a Telegram chat, with the commits since the last sent version in the caption;
 - sends an error message instead if the PDF fails to build.
@@ -50,7 +50,8 @@ jobs:
 | Input | Default | Meaning |
 | --- | --- | --- |
 | `title` | required | Paper title shown in the Telegram caption |
-| `watched_paths` | `main.tex defs.sty refs.bib sections/` | Space-separated paths; a push that changes none of them is skipped |
+| `root_file` | `main.tex` | Main LaTeX file in the repository root; the PDFs are named after it (`paper.tex` gives `paper.pdf` and `paper-diff.pdf`) |
+| `watched_paths` | `defs.sty refs.bib sections/` | Space-separated paths watched in addition to `root_file`; a push that changes none of them is skipped |
 | `xelatex` | `true` | Build with XeLaTeX; set to `false` for pdfLaTeX |
 | `baseline_commit` | empty | For manual runs: the commit to diff against (by default, the previous commit that changed the manuscript) |
 

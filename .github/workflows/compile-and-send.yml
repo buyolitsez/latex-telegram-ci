@@ -7,18 +7,23 @@ on:
         description: "Paper title shown in the Telegram caption"
         required: true
         type: string
-      watched_paths:
-        description: "Space-separated paths whose changes trigger a new PDF"
+      root_file:
+        description: "Main LaTeX file in the repository root"
         required: false
         type: string
-        default: "main.tex defs.sty refs.bib sections/"
+        default: "main.tex"
+      watched_paths:
+        description: "Space-separated paths whose changes trigger a new PDF, in addition to root_file"
+        required: false
+        type: string
+        default: "defs.sty refs.bib sections/"
       xelatex:
         description: "Build with XeLaTeX instead of pdfLaTeX"
         required: false
         type: boolean
         default: true
       baseline_commit:
-        description: "Optional commit SHA to compare main.tex against"
+        description: "Optional commit SHA to compare the paper against"
         required: false
         type: string
         default: ""
@@ -41,10 +46,12 @@ jobs:
       - name: Detect manuscript changes
         id: main_diff
         env:
+          ROOT_FILE: ${{ inputs.root_file }}
           WATCHED_PATHS: ${{ inputs.watched_paths }}
         run: |
           set -euo pipefail
-          read -ra watched_paths <<< "$WATCHED_PATHS"
+          read -ra watched_paths <<< "$ROOT_FILE $WATCHED_PATHS"
+          echo "stem=${ROOT_FILE%.tex}" >> "$GITHUB_OUTPUT"
 
           base_ref=""
           if [ "${GITHUB_EVENT_NAME:-}" = "push" ]; then
@@ -61,8 +68,8 @@ jobs:
           elif [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ]; then
             base_ref="${{ inputs.baseline_commit }}"
             if [ -n "$base_ref" ]; then
-              if ! git cat-file -e "${base_ref}:main.tex" 2>/dev/null; then
-                echo "Baseline commit does not exist or does not contain main.tex: $base_ref" >&2
+              if ! git cat-file -e "${base_ref}:${ROOT_FILE}" 2>/dev/null; then
+                echo "Baseline commit does not exist or does not contain $ROOT_FILE: $base_ref" >&2
                 exit 1
               fi
             else
@@ -75,7 +82,7 @@ jobs:
           fi
 
           changed="true"
-          if [ "${GITHUB_EVENT_NAME:-}" = "push" ] && git cat-file -e "${base_ref}:main.tex" 2>/dev/null; then
+          if [ "${GITHUB_EVENT_NAME:-}" = "push" ] && git cat-file -e "${base_ref}:${ROOT_FILE}" 2>/dev/null; then
             if git diff --quiet "$base_ref" -- "${watched_paths[@]}"; then
               changed="false"
             fi
@@ -124,18 +131,20 @@ jobs:
         if: steps.main_diff.outputs.changed == 'true' && steps.latexdiff_setup.outcome == 'success'
         continue-on-error: true
         env:
+          ROOT_FILE: ${{ inputs.root_file }}
+          STEM: ${{ steps.main_diff.outputs.stem }}
           WATCHED_PATHS: ${{ inputs.watched_paths }}
         run: |
           set -euo pipefail
 
           base_ref="${{ steps.main_diff.outputs.base_ref }}"
 
-          if git cat-file -e "${base_ref}:main.tex" 2>/dev/null; then
+          if git cat-file -e "${base_ref}:${ROOT_FILE}" 2>/dev/null; then
             before_dir="$(mktemp -d)"
             git archive "$base_ref" | tar -x -C "$before_dir"
             export LC_ALL=C.UTF-8
             export LANG=C.UTF-8
-            latexdiff --flatten --math-markup=0 "${before_dir}/main.tex" main.tex > main-diff.tex
+            latexdiff --flatten --math-markup=0 "${before_dir}/${ROOT_FILE}" "$ROOT_FILE" > "${STEM}-diff.tex"
             BASE_REF="$base_ref" python3 <<'PY'
           import os
           import re
@@ -143,7 +152,7 @@ jobs:
           from pathlib import Path
 
           base_ref = os.environ["BASE_REF"]
-          diff_tex_path = Path("main-diff.tex")
+          diff_tex_path = Path(os.environ["STEM"] + "-diff.tex")
           diff_tex = diff_tex_path.read_text()
 
           def drop_deleted_markup(tex):
@@ -178,7 +187,7 @@ jobs:
               return None
 
           def fallback_title(path):
-              if path == "main.tex":
+              if path == os.environ["ROOT_FILE"]:
                   return "Preamble"
               stem = Path(path).stem.replace("_", " ").replace("-", " ")
               return stem[:1].upper() + stem[1:]
@@ -214,7 +223,7 @@ jobs:
               return current
 
           changed_paths = subprocess.run(
-              ["git", "diff", "--name-only", base_ref, "--", *os.environ["WATCHED_PATHS"].split()],
+              ["git", "diff", "--name-only", base_ref, "--", os.environ["ROOT_FILE"], *os.environ["WATCHED_PATHS"].split()],
               check=True,
               text=True,
               stdout=subprocess.PIPE,
@@ -265,17 +274,18 @@ jobs:
           diff_tex_path.write_text(diff_tex)
           PY
           else
-            cp main.tex main-diff.tex
+            cp "$ROOT_FILE" "${STEM}-diff.tex"
             python3 <<'PY'
+          import os
           from pathlib import Path
 
-          diff_tex_path = Path("main-diff.tex")
+          diff_tex_path = Path(os.environ["STEM"] + "-diff.tex")
           diff_tex = diff_tex_path.read_text()
           summary = (
               "\\clearpage\n"
               "\\section*{Changed sections in this run}\n"
               "\\begin{itemize}\n"
-              "\\item No previous \\texttt{main.tex} version was available for comparison.\n"
+              "\\item No previous version of the paper was available for comparison.\n"
               "\\end{itemize}\n"
               "\\clearpage\n"
           )
@@ -289,7 +299,7 @@ jobs:
         if: steps.main_diff.outputs.changed == 'true'
         uses: xu-cheng/latex-action@v3
         with:
-          root_file: main.tex
+          root_file: ${{ inputs.root_file }}
           latexmk_use_xelatex: ${{ inputs.xelatex }}
 
       - name: Build diff PDF
@@ -298,7 +308,7 @@ jobs:
         continue-on-error: true
         uses: xu-cheng/latex-action@v3
         with:
-          root_file: main-diff.tex
+          root_file: ${{ steps.main_diff.outputs.stem }}-diff.tex
           latexmk_use_xelatex: ${{ inputs.xelatex }}
 
       - name: Send build result to Telegram
@@ -315,6 +325,7 @@ jobs:
           MAIN_PDF_BUILD_OUTCOME: ${{ steps.main_pdf_build.outcome }}
           DIFF_PDF_BUILD_OUTCOME: ${{ steps.diff_pdf_build.outcome }}
           TITLE: ${{ inputs.title }}
+          STEM: ${{ steps.main_diff.outputs.stem }}
         run: |
           set -euo pipefail
 
@@ -328,11 +339,11 @@ jobs:
           main_ready="false"
           diff_ready="false"
           page_count=""
-          if [ "$MAIN_PDF_BUILD_OUTCOME" = "success" ] && [ -s main.pdf ]; then
-            page_count="$(sed -n 's/^Output written on .* (\([0-9][0-9]*\) pages,.*/\1/p' main.log | tail -n 1 || true)"
+          if [ "$MAIN_PDF_BUILD_OUTCOME" = "success" ] && [ -s "${STEM}.pdf" ]; then
+            page_count="$(sed -n 's/^Output written on .* (\([0-9][0-9]*\) pages,.*/\1/p' "${STEM}.log" | tail -n 1 || true)"
             main_ready="true"
           fi
-          if [ "$DIFF_PDF_BUILD_OUTCOME" = "success" ] && [ -s main-diff.pdf ]; then
+          if [ "$DIFF_PDF_BUILD_OUTCOME" = "success" ] && [ -s "${STEM}-diff.pdf" ]; then
             diff_ready="true"
           fi
 
@@ -340,10 +351,10 @@ jobs:
             if [ "$main_ready" = "true" ]; then
               printf '%s PDF from commit %s\n' "$TITLE" "$commit_sha"
               if [ -n "$page_count" ]; then
-                printf 'Pages in main.pdf: %s\n' "$page_count"
+                printf 'Pages in %s.pdf: %s\n' "$STEM" "$page_count"
               fi
               if [ "$diff_ready" != "true" ]; then
-                printf 'Diff PDF was not built; sending main.pdf only.\n'
+                printf 'Diff PDF was not built; sending %s.pdf only.\n' "$STEM"
               fi
               printf '\n'
             else
@@ -382,12 +393,12 @@ jobs:
               curl -sSfL -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMediaGroup" \
                 -F "chat_id=${TELEGRAM_CHAT_ID}" \
                 -F "media=${media}" \
-                -F "main_pdf=@main.pdf" \
-                -F "diff_pdf=@main-diff.pdf"
+                -F "main_pdf=@${STEM}.pdf" \
+                -F "diff_pdf=@${STEM}-diff.pdf"
             else
               curl -sSfL -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendDocument" \
                 -F "chat_id=${TELEGRAM_CHAT_ID}" \
-                -F "document=@main.pdf" \
+                -F "document=@${STEM}.pdf" \
                 -F "caption=<telegram-caption.txt"
             fi
 

@@ -1,0 +1,402 @@
+name: Build LaTeX and send PDF to Telegram
+
+on:
+  workflow_call:
+    inputs:
+      title:
+        description: "Paper title shown in the Telegram caption"
+        required: true
+        type: string
+      watched_paths:
+        description: "Space-separated paths whose changes trigger a new PDF"
+        required: false
+        type: string
+        default: "main.tex defs.sty refs.bib sections/"
+      xelatex:
+        description: "Build with XeLaTeX instead of pdfLaTeX"
+        required: false
+        type: boolean
+        default: true
+      baseline_commit:
+        description: "Optional commit SHA to compare main.tex against"
+        required: false
+        type: string
+        default: ""
+    secrets:
+      TELEGRAM_BOT_TOKEN:
+        required: false
+      TELEGRAM_CHAT_ID:
+        required: false
+
+jobs:
+  build-and-send:
+    runs-on: ubuntu-latest
+    environment: TELEGRAM_BOT_TOKEN
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect manuscript changes
+        id: main_diff
+        env:
+          WATCHED_PATHS: ${{ inputs.watched_paths }}
+        run: |
+          set -euo pipefail
+          read -ra watched_paths <<< "$WATCHED_PATHS"
+
+          base_ref=""
+          if [ "${GITHUB_EVENT_NAME:-}" = "push" ]; then
+            if git rev-parse --verify --quiet refs/tags/telegram-sent >/dev/null; then
+              base_ref="$(git rev-parse refs/tags/telegram-sent)"
+              echo "Using telegram-sent tag as last successfully sent PDF baseline: $base_ref"
+            else
+              base_ref="$(jq -r '.before // empty' "$GITHUB_EVENT_PATH")"
+              if [ "$base_ref" = "0000000000000000000000000000000000000000" ]; then
+                base_ref=""
+              fi
+              echo "No successfully sent PDF baseline found; using event push baseline."
+            fi
+          elif [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ]; then
+            base_ref="${{ inputs.baseline_commit }}"
+            if [ -n "$base_ref" ]; then
+              if ! git cat-file -e "${base_ref}:main.tex" 2>/dev/null; then
+                echo "Baseline commit does not exist or does not contain main.tex: $base_ref" >&2
+                exit 1
+              fi
+            else
+              base_ref="$(git log --format=%H --skip=1 -n 1 -- "${watched_paths[@]}" || true)"
+            fi
+          fi
+
+          if [ -z "$base_ref" ]; then
+            base_ref="HEAD^"
+          fi
+
+          changed="true"
+          if [ "${GITHUB_EVENT_NAME:-}" = "push" ] && git cat-file -e "${base_ref}:main.tex" 2>/dev/null; then
+            if git diff --quiet "$base_ref" -- "${watched_paths[@]}"; then
+              changed="false"
+            fi
+          fi
+
+          echo "base_ref=$base_ref" >> "$GITHUB_OUTPUT"
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
+          if [ "$changed" = "false" ]; then
+            echo "The manuscript did not change; skipping PDF build and Telegram delivery."
+          fi
+
+      - name: Prepare standalone latexdiff
+        id: latexdiff_setup
+        if: steps.main_diff.outputs.changed == 'true'
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+
+          latexdiff_commit="af22466ac358e69c3d932a986c1c9ed971b99585"
+          latexdiff_source="$RUNNER_TEMP/latexdiff-source"
+          algorithm_diff="$RUNNER_TEMP/Algorithm-Diff-Block"
+
+          curl -fsSL --retry 3 --connect-timeout 15 --max-time 120 \
+            "https://raw.githubusercontent.com/ftilmann/latexdiff/${latexdiff_commit}/latexdiff" \
+            -o "$latexdiff_source"
+          curl -fsSL --retry 3 --connect-timeout 15 --max-time 120 \
+            "https://raw.githubusercontent.com/ftilmann/latexdiff/${latexdiff_commit}/Algorithm-Diff-Block" \
+            -o "$algorithm_diff"
+
+          printf '%s  %s\n' \
+            '7afa31f9c17111139ec3a331294d149b077954eb293ea1ba72116da123c22996' \
+            "$latexdiff_source" \
+            '59f3851b37f448b098450f998a680398e5f735645ea991dc290b0e5e68edc398' \
+            "$algorithm_diff" | sha256sum --check
+
+          awk -v module="$algorithm_diff" \
+            '/use Algorithm::Diff qw\(traverse_sequences\);/ { while ((getline line < module) > 0) print line; close(module); next } { print }' \
+            "$latexdiff_source" > "$RUNNER_TEMP/latexdiff"
+          chmod +x "$RUNNER_TEMP/latexdiff"
+          perl -c "$RUNNER_TEMP/latexdiff"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Prepare LaTeX diff source
+        id: diff_source
+        if: steps.main_diff.outputs.changed == 'true' && steps.latexdiff_setup.outcome == 'success'
+        continue-on-error: true
+        env:
+          WATCHED_PATHS: ${{ inputs.watched_paths }}
+        run: |
+          set -euo pipefail
+
+          base_ref="${{ steps.main_diff.outputs.base_ref }}"
+
+          if git cat-file -e "${base_ref}:main.tex" 2>/dev/null; then
+            before_dir="$(mktemp -d)"
+            git archive "$base_ref" | tar -x -C "$before_dir"
+            export LC_ALL=C.UTF-8
+            export LANG=C.UTF-8
+            latexdiff --flatten --math-markup=0 "${before_dir}/main.tex" main.tex > main-diff.tex
+            BASE_REF="$base_ref" python3 <<'PY'
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          base_ref = os.environ["BASE_REF"]
+          diff_tex_path = Path("main-diff.tex")
+          diff_tex = diff_tex_path.read_text()
+
+          def drop_deleted_markup(tex):
+              tex = re.sub(r"\\DIFdelbeginFL.*?\\DIFdelendFL", "", tex, flags=re.S)
+              tex = re.sub(r"\\DIFdelbegin.*?\\DIFdelend", "", tex, flags=re.S)
+              tex = re.sub(r"%DIFDELCMD <[^\n]*(?:\n|$)", "\n", tex)
+              tex = tex.replace("%DIFAUXCMD", "")
+              tex = re.sub(r"\\DIFdelFL\{(?:[^{}]|\{[^{}]*\})*\}", "", tex)
+              return re.sub(r"\\DIFdel\{(?:[^{}]|\{[^{}]*\})*\}", "", tex)
+
+          preamble, document_marker, body = diff_tex.partition("\\begin{document}")
+          if document_marker:
+              diff_tex = preamble + document_marker + drop_deleted_markup(body)
+
+          heading_start_re = re.compile(r"^\s*\\(section|subsection|subsubsection)(?:\[[^\]]*\])?\*?\{")
+          hunk_re = re.compile(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+          def extract_heading(line):
+              match = heading_start_re.match(line)
+              if not match:
+                  return None
+              start = match.end()
+              depth = 1
+              for index in range(start, len(line)):
+                  char = line[index]
+                  if char == "{":
+                      depth += 1
+                  elif char == "}":
+                      depth -= 1
+                      if depth == 0:
+                          return line[start:index]
+              return None
+
+          def fallback_title(path):
+              if path == "main.tex":
+                  return "Preamble"
+              stem = Path(path).stem.replace("_", " ").replace("-", " ")
+              return stem[:1].upper() + stem[1:]
+
+          def current_or_base_text(path):
+              file_path = Path(path)
+              if file_path.exists():
+                  return file_path.read_text()
+              result = subprocess.run(
+                  ["git", "show", f"{base_ref}:{path}"],
+                  check=False,
+                  text=True,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.DEVNULL,
+              )
+              return result.stdout if result.returncode == 0 else ""
+
+          def headings_for_path(path):
+              headings = [(1, fallback_title(path))]
+              for line_no, line in enumerate(current_or_base_text(path).splitlines(), 1):
+                  heading = extract_heading(line)
+                  if heading:
+                      headings.append((line_no, heading))
+              return headings
+
+          def section_for_line(path, line_no):
+              current = fallback_title(path)
+              for section_line, section_name in headings_for_path(path):
+                  if section_line <= line_no:
+                      current = section_name
+                  else:
+                      break
+              return current
+
+          changed_paths = subprocess.run(
+              ["git", "diff", "--name-only", base_ref, "--", *os.environ["WATCHED_PATHS"].split()],
+              check=True,
+              text=True,
+              stdout=subprocess.PIPE,
+          ).stdout.splitlines()
+
+          changed_sections = []
+          seen = set()
+          for path in changed_paths:
+              diff_output = subprocess.run(
+                  ["git", "diff", "--unified=0", base_ref, "--", path],
+                  check=True,
+                  text=True,
+                  stdout=subprocess.PIPE,
+              ).stdout
+              matched_hunk = False
+              for line in diff_output.splitlines():
+                  match = hunk_re.search(line)
+                  if not match:
+                      continue
+                  matched_hunk = True
+                  new_start = int(match.group(3))
+                  line_no = max(new_start, 1)
+                  section_name = section_for_line(path, line_no)
+                  if section_name not in seen:
+                      seen.add(section_name)
+                      changed_sections.append(section_name)
+              if not matched_hunk:
+                  section_name = fallback_title(path)
+                  if section_name not in seen:
+                      seen.add(section_name)
+                      changed_sections.append(section_name)
+
+          if changed_sections:
+              items = "\n".join(f"\\item {section}" for section in changed_sections)
+          else:
+              items = "\\item No manuscript changes were detected in this run."
+
+          summary = (
+              "\\clearpage\n"
+              "\\section*{Changed sections in this run}\n"
+              "\\begin{itemize}\n"
+              f"{items}\n"
+              "\\end{itemize}\n"
+              "\\clearpage\n"
+          )
+
+          diff_tex = diff_tex.replace("\\begin{document}", "\\begin{document}\n" + summary, 1)
+          diff_tex_path.write_text(diff_tex)
+          PY
+          else
+            cp main.tex main-diff.tex
+            python3 <<'PY'
+          from pathlib import Path
+
+          diff_tex_path = Path("main-diff.tex")
+          diff_tex = diff_tex_path.read_text()
+          summary = (
+              "\\clearpage\n"
+              "\\section*{Changed sections in this run}\n"
+              "\\begin{itemize}\n"
+              "\\item No previous \\texttt{main.tex} version was available for comparison.\n"
+              "\\end{itemize}\n"
+              "\\clearpage\n"
+          )
+          diff_tex = diff_tex.replace("\\begin{document}", "\\begin{document}\n" + summary, 1)
+          diff_tex_path.write_text(diff_tex)
+          PY
+          fi
+
+      - name: Build main PDF
+        id: main_pdf_build
+        if: steps.main_diff.outputs.changed == 'true'
+        uses: xu-cheng/latex-action@v3
+        with:
+          root_file: main.tex
+          latexmk_use_xelatex: ${{ inputs.xelatex }}
+
+      - name: Build diff PDF
+        id: diff_pdf_build
+        if: steps.main_diff.outputs.changed == 'true' && steps.diff_source.outcome == 'success'
+        continue-on-error: true
+        uses: xu-cheng/latex-action@v3
+        with:
+          root_file: main-diff.tex
+          latexmk_use_xelatex: ${{ inputs.xelatex }}
+
+      - name: Send build result to Telegram
+        if: >-
+          !cancelled() &&
+          steps.main_diff.outputs.changed == 'true' &&
+          (
+            github.event_name == 'workflow_dispatch' ||
+            (github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
+          )
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          MAIN_PDF_BUILD_OUTCOME: ${{ steps.main_pdf_build.outcome }}
+          DIFF_PDF_BUILD_OUTCOME: ${{ steps.diff_pdf_build.outcome }}
+          TITLE: ${{ inputs.title }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; then
+            echo "Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID secrets" >&2
+            exit 1
+          fi
+
+          commit_sha="${GITHUB_SHA:-local-test}"
+          commit_sha="${commit_sha:0:7}"
+          main_ready="false"
+          diff_ready="false"
+          page_count=""
+          if [ "$MAIN_PDF_BUILD_OUTCOME" = "success" ] && [ -s main.pdf ]; then
+            page_count="$(sed -n 's/^Output written on .* (\([0-9][0-9]*\) pages,.*/\1/p' main.log | tail -n 1 || true)"
+            main_ready="true"
+          fi
+          if [ "$DIFF_PDF_BUILD_OUTCOME" = "success" ] && [ -s main-diff.pdf ]; then
+            diff_ready="true"
+          fi
+
+          {
+            if [ "$main_ready" = "true" ]; then
+              printf '%s PDF from commit %s\n' "$TITLE" "$commit_sha"
+              if [ -n "$page_count" ]; then
+                printf 'Pages in main.pdf: %s\n' "$page_count"
+              fi
+              if [ "$diff_ready" != "true" ]; then
+                printf 'Diff PDF was not built; sending main.pdf only.\n'
+              fi
+              printf '\n'
+            else
+              printf 'PDF failed to build for commit %s.\n\n' "$commit_sha"
+              printf '%s\n\n' "$TITLE"
+            fi
+            printf 'New commits:\n'
+            if [ "${GITHUB_EVENT_NAME:-}" = "push" ]; then
+              printf 'Compared against last successfully sent PDF commit: %s\n' '${{ steps.main_diff.outputs.base_ref }}'
+              if ! git log --pretty=format:'- %an: %s' "${{ steps.main_diff.outputs.base_ref }}..${GITHUB_SHA}" > /tmp/new_commits.txt; then
+                printf '%s\n' '- No commits found in diff range.'
+              else
+                if [ ! -s /tmp/new_commits.txt ]; then
+                  printf '%s\n' '- No new commits found.'
+                else
+                  cat /tmp/new_commits.txt
+                fi
+              fi
+            else
+              printf 'Compared against baseline commit: %s\n' '${{ steps.main_diff.outputs.base_ref }}'
+              if ! git log --pretty=format:'- %an: %s' '${{ steps.main_diff.outputs.base_ref }}..HEAD' > /tmp/new_commits.txt; then
+                printf '%s\n' '- No commits found in diff range.'
+              else
+                if [ ! -s /tmp/new_commits.txt ]; then
+                  printf '%s\n' '- No new commits found.'
+                else
+                  cat /tmp/new_commits.txt
+                fi
+              fi
+            fi
+          } > telegram-caption.txt
+
+          if [ "$main_ready" = "true" ]; then
+            if [ "$diff_ready" = "true" ]; then
+              media="$(jq -nc --rawfile caption telegram-caption.txt '[{"type":"document","media":"attach://main_pdf","caption":$caption,"disable_content_type_detection":true},{"type":"document","media":"attach://diff_pdf","disable_content_type_detection":true}]')"
+              curl -sSfL -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMediaGroup" \
+                -F "chat_id=${TELEGRAM_CHAT_ID}" \
+                -F "media=${media}" \
+                -F "main_pdf=@main.pdf" \
+                -F "diff_pdf=@main-diff.pdf"
+            else
+              curl -sSfL -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendDocument" \
+                -F "chat_id=${TELEGRAM_CHAT_ID}" \
+                -F "document=@main.pdf" \
+                -F "caption=<telegram-caption.txt"
+            fi
+
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -f telegram-sent "$GITHUB_SHA"
+            git push --force origin refs/tags/telegram-sent
+          else
+            curl -sSfL -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+              --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+              --data-urlencode "text@telegram-caption.txt"
+          fi

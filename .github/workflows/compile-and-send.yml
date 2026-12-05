@@ -353,10 +353,17 @@ jobs:
           import os
           import re
           import subprocess
+          from datetime import datetime
           from pathlib import Path
 
           def esc(text):
               return html.escape(text, quote=False)
+
+          def short_date(iso):
+              # Author's local time, e.g. "2 Dec 16:20"; the year is shown only if it is not the current one.
+              date = datetime.fromisoformat(iso)
+              year = "" if date.year == datetime.now().year else f" {date.year}"
+              return f"{date.day} {date:%b}{year} {date:%H:%M}"
 
           def visible_length(text):
               return len(html.unescape(re.sub(r"<[^>]+>", "", text)))
@@ -386,22 +393,28 @@ jobs:
           ).stdout.strip()
           if base:
               log = subprocess.run(
-                  ["git", "log", "--reverse", "--no-merges", "--format=%an%x1f%s", f"{base}..{sha}"],
+                  ["git", "log", "--reverse", "--no-merges", "--format=%an%x1f%aI%x1f%s", f"{base}..{sha}"],
                   check=True,
                   text=True,
                   stdout=subprocess.PIPE,
               ).stdout
-              commits = [line.split("\x1f", 1) for line in log.splitlines() if "\x1f" in line]
+              commits = [line.split("\x1f", 2) for line in log.splitlines() if "\x1f" in line]
+              base_date = subprocess.run(
+                  ["git", "show", "-s", "--format=%aI", base],
+                  check=True,
+                  text=True,
+                  stdout=subprocess.PIPE,
+              ).stdout.strip()
               lines.append("")
-              lines.append(f'Changes since <a href="{repo_url}/compare/{base}...{sha}">{base[:7]}</a>:')
+              lines.append(f'Changes since <a href="{repo_url}/compare/{base}...{sha}">{base[:7]}</a> ({short_date(base_date)}):')
               if not commits:
                   lines.append("• no new commits")
               # Telegram limits: 1024 characters for a caption, 4096 for a message.
               limit = (1024 if main_ready else 4096) - 40
               # Keep the newest commits that fit; mention how many earlier ones were left out.
               items = []
-              for author, subject in reversed(commits):
-                  item = f"• <b>{esc(author)}</b>: {esc(subject)}"
+              for author, date, subject in reversed(commits):
+                  item = f"• <b>{esc(author)}</b>: {esc(subject)} · <i>{short_date(date)}</i>"
                   if visible_length("\n".join(lines + ["… and 999 earlier commits", item] + items)) > limit:
                       break
                   items.insert(0, item)

@@ -8,7 +8,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [bad, good]
+        variant: ["amsthm_only", "cleveref_no_tr", "full_declaretheorem", "full_tr_first_declare", "hyperref_only", "tr_no_cleveref", "tr_no_hyperref"]
     steps:
       - uses: actions/checkout@v4
       - uses: xu-cheng/latex-action@v3

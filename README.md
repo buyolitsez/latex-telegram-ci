@@ -4,15 +4,18 @@ A reusable GitHub Actions workflow for LaTeX papers. On every push that changes 
 
 - builds the main LaTeX file (`main.tex` by default);
 - builds a [latexdiff](https://github.com/ftilmann/latexdiff) PDF against the last version that was sent, with a list of changed sections on its first page;
-- sends both PDFs to a Telegram chat, with the commits since the last sent version in the caption;
+- publishes both PDFs as a GitHub Release (tag `pdf-<short sha>`), before and independently of Telegram, so the PDF is there even if Telegram is down or its secrets are missing or wrong;
+- sends both PDFs to a Telegram chat, with the commits since the last sent version and a link to the release in the caption;
 - sends an error message instead if the PDF fails to build.
+
+The newest PDF is always at `https://github.com/<owner>/<repo>/releases/latest`.
 
 The last sent commit is remembered by the `telegram-sent` tag in the paper repository.
 
 ## Setup
 
 1. Create a Telegram bot with [@BotFather](https://t.me/BotFather) and add it to the chat that should receive the PDFs.
-2. In the paper repository, add the secrets `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`, either as repository secrets or in an environment named `TELEGRAM_BOT_TOKEN`.
+2. In the paper repository, add the secrets `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`, either as repository secrets or in an environment named `TELEGRAM_BOT_TOKEN`. Without them the workflow still builds the PDFs and publishes the release, and only leaves a warning that Telegram was skipped.
 3. Add `.github/workflows/compile-and-send.yml` to the paper repository:
 
 ```yaml
@@ -43,7 +46,7 @@ jobs:
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
 ```
 
-`contents: write` is needed to move the `telegram-sent` tag.
+`contents: write` is needed to create releases and to move the `telegram-sent` tag.
 
 ## Inputs
 

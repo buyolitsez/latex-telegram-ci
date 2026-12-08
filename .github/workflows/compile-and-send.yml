@@ -321,6 +321,74 @@ jobs:
           root_file: ${{ steps.main_diff.outputs.stem }}-diff.tex
           latexmk_use_xelatex: ${{ inputs.xelatex }}
 
+      # Runs before the Telegram step, so the PDF lands in Releases even if Telegram is down
+      # or its secrets are missing or wrong.
+      - name: Publish PDF to GitHub Release
+        id: release
+        if: >-
+          !cancelled() &&
+          steps.main_diff.outputs.changed == 'true' &&
+          steps.main_pdf_build.outcome == 'success' &&
+          (
+            github.event_name == 'workflow_dispatch' ||
+            (github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
+          )
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TITLE: ${{ inputs.title }}
+          STEM: ${{ steps.main_diff.outputs.stem }}
+          BASE_REF: ${{ steps.main_diff.outputs.base_ref }}
+          DIFF_PDF_BUILD_OUTCOME: ${{ steps.diff_pdf_build.outcome }}
+        run: |
+          set -euo pipefail
+
+          if [ ! -s "${STEM}.pdf" ]; then
+            echo "${STEM}.pdf was not produced" >&2
+            exit 1
+          fi
+
+          short_sha="${GITHUB_SHA:0:7}"
+          tag="pdf-${short_sha}"
+          repo_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+
+          files=("${STEM}.pdf")
+          if [ "$DIFF_PDF_BUILD_OUTCOME" = "success" ] && [ -s "${STEM}-diff.pdf" ]; then
+            files+=("${STEM}-diff.pdf")
+          fi
+
+          page_count="$(sed -n 's/^Output written on .* (\([0-9][0-9]*\) pages,.*/\1/p' "${STEM}.log" | tail -n 1 || true)"
+          base="$(git rev-parse --verify --quiet "${BASE_REF}^{commit}" || true)"
+          {
+            echo "PDF built from ${repo_url}/commit/${GITHUB_SHA}"
+            if [ -n "$page_count" ]; then
+              echo
+              echo "${page_count} pages."
+            fi
+            if [ -n "$base" ]; then
+              echo
+              if [ "${#files[@]}" -gt 1 ]; then
+                echo "\`${STEM}-diff.pdf\` shows the changes since ${base:0:7}: ${repo_url}/compare/${base}...${GITHUB_SHA}"
+              else
+                echo "Changes since ${base:0:7}: ${repo_url}/compare/${base}...${GITHUB_SHA} (the diff PDF was not built)"
+              fi
+            fi
+          } > release-notes.md
+
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$tag" --notes-file release-notes.md --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$tag" "${files[@]}" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "${TITLE} (${short_sha})" \
+              --notes-file release-notes.md \
+              --latest
+          fi
+
+          echo "url=${repo_url}/releases/tag/${tag}" >> "$GITHUB_OUTPUT"
+          echo "Published ${files[*]} to ${repo_url}/releases/tag/${tag}"
+
       - name: Send build result to Telegram
         if: >-
           !cancelled() &&
@@ -337,12 +405,13 @@ jobs:
           TITLE: ${{ inputs.title }}
           STEM: ${{ steps.main_diff.outputs.stem }}
           BASE_REF: ${{ steps.main_diff.outputs.base_ref }}
+          RELEASE_URL: ${{ steps.release.outputs.url }}
         run: |
           set -euo pipefail
 
           if [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; then
-            echo "Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID secrets" >&2
-            exit 1
+            echo "::warning::TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is not set; skipping Telegram delivery (the PDF is still in GitHub Releases)."
+            exit 0
           fi
 
           commit_sha="${GITHUB_SHA:-local-test}"
@@ -388,7 +457,10 @@ jobs:
           if main_ready:
               lines.append(f"<b>{esc(env['TITLE'])}</b>")
               pages = env["PAGE_COUNT"]
-              lines.append(f"{pages} pages · {commit_link}" if pages else commit_link)
+              header = f"{pages} pages · {commit_link}" if pages else commit_link
+              if env.get("RELEASE_URL"):
+                  header += f' · <a href="{env["RELEASE_URL"]}">Release</a>'
+              lines.append(header)
               if env["DIFF_READY"] != "true":
                   lines.append("⚠️ Diff PDF was not built")
           else:

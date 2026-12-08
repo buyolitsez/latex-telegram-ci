@@ -1,0 +1,18 @@
+name: tmp thm-restate test
+on:
+  push:
+    branches: [tmp-thmrestate-test]
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [bad, good]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: xu-cheng/latex-action@v3
+        with:
+          working_directory: tst/${{ matrix.variant }}
+          root_file: main.tex
+          latexmk_use_xelatex: true

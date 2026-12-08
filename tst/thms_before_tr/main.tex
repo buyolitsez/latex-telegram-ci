@@ -1,0 +1,14 @@
+\documentclass[11pt]{article}
+\usepackage{defs}
+\begin{document}
+\section{Intro}
+\begin{restatable}{theorem}{mainthm}\label{thm:main}Main statement.\end{restatable}
+\begin{restatable}{corollary}{maincor}\label{cor:main}Cor statement.\end{restatable}
+\begin{lemma}\label{lem:a}A.\end{lemma}
+\begin{proposition}\label{prop:p}P.\end{proposition}
+\section{Proofs}
+\mainthm*
+\maincor*
+\begin{lemma}\label{lem:b}B.\end{lemma}
+CHECK: \cref{thm:main}; \cref{cor:main}; \cref{lem:a}; \cref{prop:p}; \cref{lem:b}; \cref{lem:a,lem:b}.
+\end{document}

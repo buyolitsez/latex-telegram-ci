@@ -8,7 +8,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: ["amsthm_only", "cleveref_no_tr", "full_declaretheorem", "full_tr_first_declare", "hyperref_only", "tr_no_cleveref", "tr_no_hyperref"]
+        include:
+          - variant: thms_before_tr
+            tl: latest
+          - variant: tl2025
+            tl: "2025"
+          - variant: tl2025
+            tl: latest
     steps:
       - uses: actions/checkout@v4
       - uses: xu-cheng/latex-action@v3
@@ -16,3 +22,9 @@ jobs:
           working_directory: tst/${{ matrix.variant }}
           root_file: main.tex
           latexmk_use_xelatex: true
+          texlive_version: ${{ matrix.tl }}
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: pdf-${{ matrix.variant }}-${{ matrix.tl }}
+          path: tst/${{ matrix.variant }}/main.pdf
